@@ -1,91 +1,105 @@
-# Тестовое задание для PHP-разработчика
+# WAEST — WhatsApp Encryption Stream
 
-Требуется реализовать декораторы для [PSR-7 потоков](https://github.com/php-fig/http-message/blob/14b9b813c5e36af4498ef38ef97938bf7090fd52/src/StreamInterface.php), которые будут зашифровывать и расшифровывать их по алгоритмам, используемым WhatsApp.
-Текстовые описания алгоритмов можно будет найти ниже.  
+[![PHPUnit](https://github.com/yuriytaranov/waest/actions/workflows/phpunit.yml/badge.svg?branch=main)](https://github.com/yuriytaranov/waest/actions/workflows/phpunit.yml)
 
-Код необходимо оформить в виде пакета для composer. От реализации ожидается промышленное качество кода.
+WAEST wraps PSR-7 streams to encrypt and decrypt files in the WhatsApp media format. It supports images, audio, video, and documents. For audio and video, it generates a sidecar of per-chunk authentication tags in the same pass as encryption.
 
-Эталонные файлы находятся в [tests/fixtures](tests/fixtures). Для примеров запуска CLI используется каталог `samples`.
+## Installation
 
-* `*.original` - оригинальный файл;
-* `*.key` - ключ для шифрования (дешифрования) - `mediaKey`;
-* `*.encrypted` - зашифрованный файл;
-* `*.sidecar` - информация для стриминга.
+WAEST requires PHP 8.1 or later with the OpenSSL and Ctype extensions. In your Composer project, register the GitHub repository and install the `main` branch.
 
-В качестве задания со звёздочкой можно реализовать генерацию информации для стриминга.
-Эта генерация не должна делать дополнительных чтений из потока-исходника.
+```sh
+composer config repositories.waest vcs https://github.com/yuriytaranov/waest.git
+composer require yuriytaranov/waest:dev-main "guzzlehttp/psr7:^2.9"
+```
 
-## Шифрование
+The examples use Guzzle PSR-7. You can use any stream that implements `Psr\Http\Message\StreamInterface` from `psr/http-message` 2.x.
 
-1. Generate your own `mediaKey`, which needs to be 32 bytes, or use an existing one when available.
-2. Expand it to 112 bytes using HKDF with SHA-256 and type-specific application info (see below). Call this value `mediaKeyExpanded`.
-3. Split `mediaKeyExpanded` into:
-	- `iv`: `mediaKeyExpanded[:16]`
-	- `cipherKey`: `mediaKeyExpanded[16:48]`
-	- `macKey`: `mediaKeyExpanded[48:80]`
-	- `refKey`: `mediaKeyExpanded[80:]` (not used)
-4. Encrypt the file with AES-CBC using `cipherKey` and `iv`, pad it and call it `enc`. 
-5. Sign `iv + enc` with `macKey` using HMAC SHA-256 and store the first 10 bytes of the hash as `mac`.
-6. Append `mac` to the `enc` to obtain the result.
+## Encrypt and decrypt a document
 
-## Дешифрование
+Generate a fresh 32-byte binary key for each file. Keep the key and media type for decryption. The encrypted payload contains the ciphertext and a 10-byte authentication tag.
 
-1. Obtain `mediaKey`.
-2. Expand it to 112 bytes using HKDF with SHA-256 and type-specific application info (see below). Call this value `mediaKeyExpanded`.
-3. Split `mediaKeyExpanded` into:
-	- `iv`: `mediaKeyExpanded[:16]`
-	- `cipherKey`: `mediaKeyExpanded[16:48]`
-	- `macKey`: `mediaKeyExpanded[48:80]`
-	- `refKey`: `mediaKeyExpanded[80:]` (not used)
-4. Obtain encrypted media data and split it into:
-	- `file`: `mediaData[:-10]`
-	- `mac`: `mediaData[-10:]`
-5. Validate media data with HMAC by signing `iv + file` with `macKey` using SHA-256. Take in mind that `mac` is truncated to 10 bytes, so you should compare only the first 10 bytes.
-6. Decrypt `file` with AES-CBC using `cipherKey` and `iv`, and unpad it to obtain the result.
+```php
+<?php
+require 'vendor/autoload.php';
 
-## Информационные строки для HKDF
+use GuzzleHttp\Psr7\Utils;
+use Waest\DecryptingStream;
+use Waest\EncryptingStream;
 
-HKDF позволяет указывать информационные строки, специфичные для контекста/приложения.
-В данном случае контекстом является тип файла, для каждого из которых своя информационная строка:
+$key = random_bytes(32);
+$source = Utils::streamFor('Meeting notes');
+$encrypted = new EncryptingStream($source, $key, 'DOCUMENT');
+$payload = $encrypted->getContents();
 
-| Media Type | Application Info         |
-| ---------- | ------------------------ |
-| IMAGE      | `WhatsApp Image Keys`    |
-| VIDEO      | `WhatsApp Video Keys`    |
-| AUDIO      | `WhatsApp Audio Keys`    |
-| DOCUMENT   | `WhatsApp Document Keys` |
+$decrypted = new DecryptingStream(Utils::streamFor($payload), $key, 'DOCUMENT');
+echo $decrypted->getContents(); // Meeting notes
+```
 
-## Информация для стриминга
+For large files, call `read(65536)` in a loop until `eof()` returns true. The `getContents()` method loads all remaining bytes into a single string.
 
-This step is required only for streamable media, e.g. video and audio. 
-As CBC mode allows to decrypt a data from random offset (block-size aligned), it is possible to play and seek the media without the need to fully download it. 
-That said, we have to generate a `sidecar`. 
+## Write in chunks and verify a video sidecar
 
-Do it by signing every `[n*64K, (n+1)*64K+16]` chunk with `macKey`, truncating the result to the first 10 bytes. 
-Then combine everything in one piece.
+Run this example from the repository root after installing the [test dependencies](#running-the-tests). It uses the public test key and video from the [reference files](tests/fixtures).
 
-## Полезные пакеты
+```php
+<?php
+require 'vendor/autoload.php';
 
-* [jsq/psr7-stream-encryption](https://github.com/jeskew/php-encrypted-streams) - декораторы для шифрования, дешифрования и хеширования;
-* [guzzlehttp/psr7](https://github.com/guzzle/psr7) - одна из реализаций PSR-7.
+use GuzzleHttp\Psr7\Utils;
+use Waest\EncryptingStream;
 
-## Проверка реализации
+$video = 'tests/fixtures/VIDEO';
+$key = file_get_contents($video . '.key');
+$source = Utils::streamFor(Utils::tryFopen($video . '.original', 'rb'));
+$sink = Utils::streamFor('');
+$writer = new EncryptingStream($sink, $key, 'VIDEO');
 
-Для запуска тестов с версиями из `composer.lock` нужны PHP 8.4.1 или новее и Composer. Библиотека поддерживает PHP 8.1+.
+Utils::copyToStream($source, $writer);
+$writer->close(); // Writes the final block and tag. The sink stays open.
+
+$sink->rewind();
+if ($sink->getContents() !== file_get_contents($video . '.encrypted')) {
+    throw new RuntimeException('Unexpected ciphertext');
+}
+if ($writer->getSidecar() !== file_get_contents($video . '.sidecar')) {
+    throw new RuntimeException('Unexpected sidecar');
+}
+echo "Ciphertext and all seven sidecar tags match.\n";
+```
+
+## How the streams work
+
+[EncryptedStreamDecorator](src/EncryptedStreamDecorator.php) uses [HKDF-SHA256](src/HKDF.php) to derive the IV, encryption key, and MAC key from the media key and type. Each type uses a different HKDF context.
+
+- **Encryption.** [EncryptingStream](src/EncryptingStream.php) processes AES-256-CBC blocks, applies PKCS#7 padding, and appends the first 10 bytes of HMAC-SHA256 over the IV and ciphertext. Choose one direction per instance. Read through EOF for a source, or call `close()` after the last write for a sink.
+- **Sidecars.** For `AUDIO` and `VIDEO`, the stream signs overlapping windows of the IV, ciphertext, and final tag. Each window spans up to 65,552 bytes and advances by 65,536 bytes. Call `getSidecar()` after encryption finishes.
+- **Decryption.** [DecryptingStream](src/DecryptingStream.php) reads and authenticates the entire input before returning the first plaintext byte. It caches the IV and ciphertext in `php://temp`, which spills to disk for large inputs. After verification, `seek()` works even when the original source cannot rewind. A failed MAC raises a `RuntimeException` on read.
+
+Files created by the earlier HKDF-Expand-only implementation need to be encrypted again from the originals.
+
+## Running the tests
+
+The [locked development dependencies](composer.lock) require PHP 8.4.1 or later. Install them and run PHPUnit from the repository root.
 
 ```sh
 composer install
 vendor/bin/phpunit
 ```
 
-[Контрольные файлы](tests/fixtures) хранятся отдельно от демонстрационных данных в `samples/`. Тесты сравнивают результат шифрования и расшифровки с готовыми файлами для IMAGE, AUDIO и VIDEO. Для VIDEO отдельно проверяются все семь подписей `sidecar`. Для DOCUMENT есть проверка обратимости. После установки зависимостей тесты работают без сети.
+The suite runs offline after installation. [ReferenceFilesTest](tests/ReferenceFilesTest.php) compares both encryption modes and decryption against the [published test files](tests/fixtures/README.md).
 
-### Чтение и запись
+| Media type | Encryption and decryption | Sidecar |
+| --- | --- | --- |
+| `IMAGE` | Byte-for-byte match | Not applicable |
+| `AUDIO` | Byte-for-byte match | Checked against a separate HMAC calculation |
+| `VIDEO` | Byte-for-byte match | All 70 bytes match the reference file |
+| `DOCUMENT` | Round trip only | Not applicable |
 
-`EncryptingStream` поддерживает два режима. При чтении из исходного потока он возвращает зашифрованные байты. При записи в выходной поток нужно вызвать `close()` для добавления последнего блока и MAC. Получатель остаётся открытым. Режимы нельзя смешивать в одном экземпляре.
+## CLI demo
 
-Для AUDIO и VIDEO метод `getSidecar()` возвращает полный результат после чтения до конца или завершения записи. Окна длиной до 65 552 байт со сдвигом 65 536 байт берутся из `IV || ciphertext || MAC`.
+Run [`php encrypt.php`](encrypt.php) followed by [`php decrypt.php`](decrypt.php) to try the files under `samples/original/`. The demo stores keys beside the encrypted files in `samples/encrypt/` and writes recovered files to `samples/decrypt/`. Use test data only.
 
-`DecryptingStream` проверяет MAC всего файла до выдачи первого байта. Зашифрованные данные хранятся в `php://temp`, который при превышении лимита памяти использует временный файл. После проверки можно читать произвольные диапазоны даже из неперематываемого источника. Для больших файлов используйте `read()` по частям. Вызов `getContents()` возвращает весь остаток одной строкой.
+## Specification
 
-Файлы старой версии, полученные только с HKDF-Expand, несовместимы с полным HKDF. Для них потребуется повторное шифрование исходных данных.
+The [original assignment](docs/assignment.md) describes the media format and project requirements.
