@@ -112,17 +112,21 @@ foreach (MEDIA_TYPES as $type) {
 
         try {
             $mediaKey = readMediaKey($keyPath);
-            $cipherBlob = file_get_contents($srcPath);
-            if ($cipherBlob === false) {
-                throw new RuntimeException("Чтение: {$srcPath}");
-            }
-
-            $in = Utils::streamFor($cipherBlob);
+            $in = Utils::streamFor(Utils::tryFopen($srcPath, 'rb'));
             $dec = new DecryptingStream($in, $mediaKey, $type);
-            $plain = $dec->getContents();
-
-            if (file_put_contents($outPath, $plain) === false) {
-                throw new RuntimeException("Запись: {$outPath}");
+            // Authenticate before opening (and possibly truncating) the destination.
+            $dec->eof();
+            $out = Utils::tryFopen($outPath, 'wb');
+            try {
+                while (!$dec->eof()) {
+                    $chunk = $dec->read(65536);
+                    if (fwrite($out, $chunk) !== strlen($chunk)) {
+                        throw new RuntimeException("Запись: {$outPath}");
+                    }
+                }
+            } finally {
+                fclose($out);
+                $dec->close();
             }
 
             echo "{$srcPath} → {$outPath}\n";

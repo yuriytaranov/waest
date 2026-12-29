@@ -3,19 +3,16 @@ declare(strict_types=1);
 
 namespace Waest\Tests;
 
+use GuzzleHttp\Psr7\FnStream;
 use GuzzleHttp\Psr7\Utils;
 use PHPUnit\Framework\TestCase;
 use Random\RandomException;
 use RuntimeException;
 use Waest\DecryptingStream;
 use Waest\EncryptingStream;
-use Waest\HKDF;
-use Waest\PaddingTrait;
 
 final class DecryptingStreamTest extends TestCase
 {
-    use PaddingTrait;
-
     /**
      * @throws RandomException
      */
@@ -65,13 +62,14 @@ final class DecryptingStreamTest extends TestCase
         $out->rewind();
         $blob = $out->getContents();
         self::assertGreaterThan(10, strlen($blob));
-        $corrupt = substr($blob, 0, -1) . 'X';
+        $corrupt = $blob;
+        $corrupt[-1] = chr(ord($corrupt[-1]) ^ 1);
         $badStream = Utils::streamFor($corrupt);
 
         $dec = new DecryptingStream($badStream, $mediaKey, 'IMAGE');
         $this->expectException(RuntimeException::class);
         $this->expectExceptionMessage('MAC verification failed.');
-        $dec->getContents();
+        $dec->read(1);
     }
 
     /**
@@ -110,7 +108,7 @@ final class DecryptingStreamTest extends TestCase
         $out->rewind();
         $cipherMac = $out->getContents();
 
-        $expanded = HKDF::expand112ForType($mediaKey, $mediaType);
+        $expanded = hash_hkdf('sha256', $mediaKey, 112, 'WhatsApp Video Keys');
         $iv = substr($expanded, 0, 16);
         $cipherKey = substr($expanded, 16, 32);
         $macKey = substr($expanded, 48, 32);
@@ -122,15 +120,14 @@ final class DecryptingStreamTest extends TestCase
             substr(hash_hmac('sha256', $iv . $cipher, $macKey, true), 0, 10),
         );
 
-        $padded = openssl_decrypt(
+        $refPlain = openssl_decrypt(
             $cipher,
             'aes-256-cbc',
             $cipherKey,
-            OPENSSL_RAW_DATA | OPENSSL_ZERO_PADDING,
+            OPENSSL_RAW_DATA,
             $iv,
         );
-        self::assertNotFalse($padded);
-        $refPlain = self::removePadding($padded, 16);
+        self::assertSame($plain, $refPlain);
 
         $out->rewind();
         $dec = new DecryptingStream($out, $mediaKey, $mediaType);
@@ -157,6 +154,36 @@ final class DecryptingStreamTest extends TestCase
         $dec->seek(6);
         self::assertSame('world', $dec->read(10));
         self::assertTrue($dec->eof());
+    }
+
+    public function testShortReadsAcrossMacAndBlockBoundaries(): void
+    {
+        $key = random_bytes(32);
+        $plain = str_repeat('0123456789abcdef', 4);
+        $source = Utils::streamFor('');
+        $writer = new EncryptingStream($source, $key, 'DOCUMENT');
+        $writer->write($plain);
+        $writer->close();
+        $source->rewind();
+
+        $input = FnStream::decorate($source, [
+            'isSeekable' => static fn (): bool => false,
+            'read' => static fn (int $length): string => $source->read(min(3, $length)),
+        ]);
+        $reader = new DecryptingStream($input, $key, 'DOCUMENT');
+        self::assertSame(substr($plain, 0, 15), $reader->read(15));
+        self::assertSame(substr($plain, 15, 2), $reader->read(2));
+        $reader->seek(-1, SEEK_CUR);
+        self::assertSame(substr($plain, 16), $reader->getContents());
+        $reader->rewind();
+        self::assertSame($plain, (string) $reader);
+    }
+
+    public function testTruncatedPayloadNeverReturnsPlaintext(): void
+    {
+        $reader = new DecryptingStream(Utils::streamFor(str_repeat('x', 25)), random_bytes(32), 'IMAGE');
+        $this->expectException(RuntimeException::class);
+        $reader->read(1);
     }
 
     public function testWriteThrows(): void

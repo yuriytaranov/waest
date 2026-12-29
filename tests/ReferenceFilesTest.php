@@ -48,6 +48,23 @@ final class ReferenceFilesTest extends TestCase
         self::assertSame(substr($plain, -17), $reader->getContents());
     }
 
+    #[DataProvider('mediaTypes')]
+    public function testEncryptionOnReadMatchesPublishedBytes(string $type): void
+    {
+        $source = Utils::streamFor(self::fixture($type, 'original'));
+        $reader = new EncryptingStream($source, self::fixture($type, 'key'), $type);
+        $expected = self::fixture($type, 'encrypted');
+        self::assertSame(strlen($expected), $reader->getSize());
+        self::assertSame($expected, $reader->read(5) . $reader->getContents());
+        if ($type === 'VIDEO') {
+            self::assertSame(self::fixture('VIDEO', 'sidecar'), $reader->getSidecar());
+        }
+        $reader->seek(13);
+        self::assertSame(substr($expected, 13, 57), $reader->read(57));
+        $reader->seek(-10, SEEK_END);
+        self::assertSame(substr($expected, -10), $reader->getContents());
+    }
+
     public function testVideoSidecarMatchesAllSevenPublishedTags(): void
     {
         $writer = new EncryptingStream(Utils::streamFor(''), self::fixture('VIDEO', 'key'), 'VIDEO');
