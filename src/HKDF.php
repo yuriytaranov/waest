@@ -7,11 +7,12 @@ use InvalidArgumentException;
 
 final class HKDF
 {
-    public const int LENGTH = 112;
+    public const LENGTH = 112;
 
     public static function expand112ForType(string $prk, string $type): string
     {
-        return self::expand($prk, self::LENGTH, self::infoForType($type));
+        // Keep the public parameter name for named arguments. Its value is the raw media key.
+        return hash_hkdf('sha256', $prk, self::LENGTH, self::infoForType($type));
     }
 
     public static function infoForType(string $type): string
@@ -27,6 +28,7 @@ final class HKDF
         };
     }
 
+    /** RFC 5869 Expand only, for an already extracted pseudorandom key. */
     public static function expand(
         string $prk,
         int $length,

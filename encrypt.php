@@ -87,9 +87,9 @@ foreach (MEDIA_TYPES as $type) {
         try {
             $mediaKey = random_bytes(32);
 
-            $buf = fopen('php://memory', 'w+b');
+            $buf = fopen('php://temp', 'w+b');
             if ($buf === false) {
-                throw new RuntimeException('php://memory');
+                throw new RuntimeException('php://temp');
             }
 
             $out = Utils::streamFor($buf);
@@ -114,11 +114,11 @@ foreach (MEDIA_TYPES as $type) {
 
             $enc->close();
             $out->rewind();
-            $cipherOut = $out->getContents();
 
-            if (file_put_contents($encryptedPath, $cipherOut) === false) {
+            if (file_put_contents($encryptedPath, $buf) !== $out->getSize()) {
                 throw new RuntimeException("Запись: {$encryptedPath}");
             }
+            $out->close();
             if (file_put_contents($keyPath, bin2hex($mediaKey) . "\n") === false) {
                 throw new RuntimeException("Запись: {$keyPath}");
             }

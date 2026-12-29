@@ -5,7 +5,6 @@ namespace Waest;
 
 use InvalidArgumentException;
 use LogicException;
-use Psr\Http\Message\StreamInterface;
 use RuntimeException;
 use Throwable;
 
@@ -13,22 +12,18 @@ final class DecryptingStream extends EncryptedStreamDecorator
 {
     use PaddingTrait;
 
-    private const string CIPHER = 'aes-256-cbc';
-    private const int MAC_TRUNCATE_LEN = 10;
+    private const BLOCK_SIZE = 16;
+    private const MAC_LENGTH = 10;
+    private const CHUNK_SIZE = 65536;
 
-    private bool $decrypted = false;
-
-    private string $plaintext = '';
+    /** @var resource|null Verified IV followed by ciphertext. Never cache plaintext on disk. */
+    private $cache = null;
+    private ?int $size = null;
     private int $position = 0;
-
-    public function __construct(StreamInterface $stream, string $mediaKey, string $mediaType)
-    {
-        parent::__construct($stream, $mediaKey, $mediaType);
-    }
 
     protected function processRead(string $data): string
     {
-        throw new LogicException('Use DecryptingStream::read(); incremental decrypt is not supported.');
+        throw new LogicException('Use DecryptingStream::read() to read authenticated data.');
     }
 
     protected function processWrite(string $data): string
@@ -52,19 +47,25 @@ final class DecryptingStream extends EncryptedStreamDecorator
             return '';
         }
 
-        $this->ensureDecrypted();
+        $length = min($length, $this->verifiedSize() - $this->position);
+        if ($length === 0) {
+            return '';
+        }
 
-        $chunk = substr($this->plaintext, $this->position, $length);
-        $this->position += strlen($chunk);
+        $skip = $this->position % self::BLOCK_SIZE;
+        $blocks = intdiv($length + $skip + self::BLOCK_SIZE - 1, self::BLOCK_SIZE);
+        $plain = $this->decryptBlocks($this->cache, $this->position - $skip, $blocks * self::BLOCK_SIZE);
+        $this->position += $length;
 
-        return $chunk;
+        return substr($plain, $skip, $length);
     }
 
     public function getContents(): string
     {
-        $this->ensureDecrypted();
-        $result = substr($this->plaintext, $this->position);
-        $this->position = strlen($this->plaintext);
+        $result = '';
+        while (!$this->eof()) {
+            $result .= $this->read(self::CHUNK_SIZE);
+        }
 
         return $result;
     }
@@ -72,12 +73,8 @@ final class DecryptingStream extends EncryptedStreamDecorator
     public function __toString(): string
     {
         try {
-            $this->ensureDecrypted();
-            $this->position = 0;
-            $out = $this->plaintext;
-            $this->position = strlen($this->plaintext);
-
-            return $out;
+            $this->rewind();
+            return $this->getContents();
         } catch (Throwable) {
             return '';
         }
@@ -85,30 +82,28 @@ final class DecryptingStream extends EncryptedStreamDecorator
 
     public function eof(): bool
     {
-        $this->ensureDecrypted();
-
-        return $this->position >= strlen($this->plaintext);
+        return $this->position >= $this->verifiedSize();
     }
 
     public function tell(): int
     {
-        $this->ensureDecrypted();
-
         return $this->position;
+    }
+
+    public function isSeekable(): bool
+    {
+        return $this->cache !== null || $this->stream->isReadable();
     }
 
     public function seek(int $offset, int $whence = SEEK_SET): void
     {
-        $this->ensureDecrypted();
-        $len = strlen($this->plaintext);
-
+        $len = $this->verifiedSize();
         $newPos = match ($whence) {
             SEEK_SET => $offset,
             SEEK_CUR => $this->position + $offset,
             SEEK_END => $len + $offset,
             default => throw new InvalidArgumentException('Invalid seek whence.'),
         };
-
         if ($newPos < 0) {
             throw new RuntimeException('Seek before start of stream.');
         }
@@ -118,80 +113,135 @@ final class DecryptingStream extends EncryptedStreamDecorator
 
     public function rewind(): void
     {
-        if ($this->decrypted) {
-            $this->position = 0;
-
-            return;
-        }
-
-        if ($this->stream->isSeekable()) {
-            $this->stream->rewind();
-        }
-
         $this->position = 0;
     }
 
     public function getSize(): ?int
     {
-        if (!$this->decrypted) {
-            return null;
-        }
-
-        return strlen($this->plaintext);
+        return $this->size;
     }
 
-    private function ensureDecrypted(): void
+    public function close(): void
     {
-        if ($this->decrypted) {
-            return;
-        }
-
-        $payload = $this->readAllFromUnderlying();
-        $payloadLen = strlen($payload);
-        if ($payloadLen < self::MAC_TRUNCATE_LEN) {
-            throw new RuntimeException('Encrypted payload too short.');
-        }
-
-        $mac = substr($payload, -self::MAC_TRUNCATE_LEN);
-        $cipher = substr($payload, 0, -self::MAC_TRUNCATE_LEN);
-
-        $expectedMac = substr(
-            hash_hmac('sha256', $this->iv . $cipher, $this->macKey, true),
-            0,
-            self::MAC_TRUNCATE_LEN,
-        );
-
-        if (!hash_equals($expectedMac, $mac)) {
-            throw new RuntimeException('MAC verification failed.');
-        }
-
-        $paddedPlain = openssl_decrypt(
-            $cipher,
-            self::CIPHER,
-            $this->cipherKey,
-            OPENSSL_RAW_DATA | OPENSSL_ZERO_PADDING,
-            $this->iv,
-        );
-
-        if ($paddedPlain === false) {
-            throw new RuntimeException('Decryption failed.');
-        }
-
-        $this->plaintext = self::removePadding($paddedPlain, 16);
-        $this->decrypted = true;
+        $this->releaseCache();
+        parent::close();
     }
 
-    private function readAllFromUnderlying(): string
+    public function detach()
+    {
+        $this->releaseCache();
+        return parent::detach();
+    }
+
+    private function releaseCache(): void
+    {
+        if ($this->cache !== null) {
+            fclose($this->cache);
+            $this->cache = null;
+        }
+        $this->size = null;
+        $this->position = 0;
+    }
+
+    /**
+     * The MAC covers the entire file. Verify it before returning even one byte.
+     * php://temp spills ciphertext to disk when the in-memory limit is reached.
+     */
+    private function verifiedSize(): int
+    {
+        if ($this->size !== null) {
+            return $this->size;
+        }
+
+        $cache = fopen('php://temp', 'w+b');
+        if ($cache === false) {
+            throw new RuntimeException('Cannot open ciphertext cache.');
+        }
+
+        try {
+            $length = $this->authenticate($cache);
+            $lastOffset = $length - self::BLOCK_SIZE;
+            $last = $this->decryptBlocks($cache, $lastOffset, self::BLOCK_SIZE);
+            $this->size = $lastOffset + strlen(self::removePadding($last));
+            $this->cache = $cache;
+
+            return $this->size;
+        } catch (Throwable $e) {
+            fclose($cache);
+            throw $e;
+        }
+    }
+
+    /** @param resource $cache */
+    private function authenticate($cache): int
     {
         if ($this->stream->isSeekable()) {
             $this->stream->rewind();
         }
 
-        $buffer = '';
-        while (!$this->stream->eof()) {
-            $buffer .= $this->stream->read(65536);
+        $hmac = hash_init('sha256', HASH_HMAC, $this->macKey);
+        hash_update($hmac, $this->iv);
+        if (fwrite($cache, $this->iv) !== self::BLOCK_SIZE) {
+            throw new RuntimeException('Cannot cache IV.');
         }
 
-        return $buffer;
+        // Retain the last ten bytes even if the tag spans several short reads.
+        $tail = '';
+        $length = 0;
+        while (!$this->stream->eof()) {
+            $chunk = $this->stream->read(self::CHUNK_SIZE);
+            if ($chunk === '' && !$this->stream->eof()) {
+                throw new RuntimeException('Ciphertext stream made no progress.');
+            }
+            $tail .= $chunk;
+            if (strlen($tail) <= self::MAC_LENGTH) {
+                continue;
+            }
+
+            $cipher = substr($tail, 0, -self::MAC_LENGTH);
+            $tail = substr($tail, -self::MAC_LENGTH);
+            hash_update($hmac, $cipher);
+            if (fwrite($cache, $cipher) !== strlen($cipher)) {
+                throw new RuntimeException('Cannot cache ciphertext.');
+            }
+            $length += strlen($cipher);
+        }
+
+        if ($length === 0 || $length % self::BLOCK_SIZE !== 0) {
+            throw new RuntimeException('Invalid encrypted payload length.');
+        }
+        $expected = substr(hash_final($hmac, true), 0, self::MAC_LENGTH);
+        if (!hash_equals($expected, $tail)) {
+            throw new RuntimeException('MAC verification failed.');
+        }
+
+        return $length;
+    }
+
+    /** @param resource $cache */
+    private function decryptBlocks($cache, int $offset, int $length): string
+    {
+        // With the IV prepended, the plaintext offset points at the previous
+        // ciphertext block, which is the IV for this range.
+        if (fseek($cache, $offset) !== 0) {
+            throw new RuntimeException('Cannot seek in ciphertext cache.');
+        }
+        $iv = fread($cache, self::BLOCK_SIZE);
+        $cipher = stream_get_contents($cache, $length);
+        if ($iv === false || strlen($iv) !== self::BLOCK_SIZE || $cipher === false || strlen($cipher) !== $length) {
+            throw new RuntimeException('Cannot read cached ciphertext.');
+        }
+        $plain = openssl_decrypt(
+            $cipher,
+            'aes-256-cbc',
+            $this->cipherKey,
+            OPENSSL_RAW_DATA | OPENSSL_ZERO_PADDING,
+            $iv,
+        );
+        if ($plain === false) {
+            throw new RuntimeException('Decryption failed.');
+        }
+
+        return $plain;
     }
 }

@@ -3,17 +3,14 @@ declare(strict_types=1);
 
 namespace Waest\Tests;
 
+use GuzzleHttp\Psr7\FnStream;
 use GuzzleHttp\Psr7\Utils;
 use PHPUnit\Framework\TestCase;
 use Random\RandomException;
 use Waest\EncryptingStream;
-use Waest\HKDF;
-use Waest\PaddingTrait;
 
 final class EncryptingStreamTest extends TestCase
 {
-    use PaddingTrait;
-
     /**
      * @throws RandomException
      */
@@ -45,17 +42,16 @@ final class EncryptingStreamTest extends TestCase
         $out->rewind();
         $all = $out->getContents();
 
-        $expanded = HKDF::expand112ForType($mediaKey, $mediaType);
+        $expanded = hash_hkdf('sha256', $mediaKey, 112, 'WhatsApp Image Keys');
         $iv = substr($expanded, 0, 16);
         $cipherKey = substr($expanded, 16, 32);
         $macKey = substr($expanded, 48, 32);
 
-        $padded = self::addPadding($plain, 16);
         $ciphertextExpected = openssl_encrypt(
-            $padded,
+            $plain,
             'aes-256-cbc',
             $cipherKey,
-            OPENSSL_RAW_DATA | OPENSSL_ZERO_PADDING,
+            OPENSSL_RAW_DATA,
             $iv,
         );
         self::assertNotFalse($ciphertextExpected);
@@ -66,57 +62,51 @@ final class EncryptingStreamTest extends TestCase
         self::assertSame($ciphertextExpected . $mac10, $all);
     }
 
-    /**
-     * @throws RandomException
-     */
-    public function testEncryptingStreamGeneratesSidecarWithoutExtraReads(): void
+    public function testSidecarUsesTheEncryptedStreamWithoutRereadingTheSource(): void
     {
         $mediaKey = random_bytes(32);
-        $mediaType = 'IMAGE';
+        $plain = random_bytes(65536 + 139);
+        $source = Utils::streamFor($plain);
+        $bytesRead = 0;
+        $input = FnStream::decorate($source, [
+            'read' => static function (int $length) use ($source, &$bytesRead): string {
+                $part = $source->read(min(317, $length));
+                $bytesRead += strlen($part);
+                return $part;
+            },
+            'isSeekable' => static fn (): bool => false,
+        ]);
 
-        // >64KB, with a tail to ensure a final partial chunk.
-        $plain = random_bytes(65536 + 16 + 123);
+        $enc = new EncryptingStream($input, $mediaKey, 'AUDIO');
+        $encrypted = $enc->read(7) . $enc->getContents();
+        self::assertSame(strlen($plain), $bytesRead);
+        self::assertSame(strlen($encrypted), $enc->tell());
+        self::assertTrue($enc->eof());
 
-        $out = Utils::streamFor('');
-        $enc = new EncryptingStream($out, $mediaKey, $mediaType);
-
-        // Write in awkward sizes to exercise buffering.
-        $offset = 0;
-        foreach ([1, 7, 8191, 3, 65536, 5, 9999] as $len) {
-            if ($offset >= strlen($plain)) {
-                break;
-            }
-            $part = substr($plain, $offset, $len);
-            $offset += strlen($part);
-            $enc->write($part);
-        }
-        if ($offset < strlen($plain)) {
-            $enc->write(substr($plain, $offset));
-        }
-
-        $enc->close();
-
-        $expanded = HKDF::expand112ForType($mediaKey, $mediaType);
+        $expanded = hash_hkdf('sha256', $mediaKey, 112, 'WhatsApp Audio Keys');
         $macKey = substr($expanded, 48, 32);
+        $signed = substr($expanded, 0, 16) . $encrypted;
+        $first = hash_hmac('sha256', substr($signed, 0, 65552), $macKey, true);
+        $last = hash_hmac('sha256', substr($signed, 65536), $macKey, true);
+        self::assertSame(substr($first, 0, 10) . substr($last, 0, 10), $enc->getSidecar());
+    }
 
-        $sidecarExpected = '';
-        $buf = $plain;
-        $chunkSize = 65536;
-        $overlap = 16;
-        $windowLen = $chunkSize + $overlap;
+    public function testShortWritesAndFinalization(): void
+    {
+        $key = random_bytes(32);
+        $sink = Utils::streamFor('');
+        $short = FnStream::decorate($sink, [
+            'write' => static fn (string $data): int => $sink->write(substr($data, 0, 3)),
+        ]);
+        $writer = new EncryptingStream($short, $key, 'DOCUMENT');
+        $writer->write(str_repeat('a', 16));
+        $writer->close();
+        $writer->close();
 
-        while (strlen($buf) >= $windowLen) {
-            $window = substr($buf, 0, $windowLen);
-            $h = hash_hmac('sha256', $window, $macKey, true);
-            $sidecarExpected .= substr($h, 0, 10);
-            $buf = substr($buf, $chunkSize);
-        }
-        if ($buf !== '') {
-            $h = hash_hmac('sha256', $buf, $macKey, true);
-            $sidecarExpected .= substr($h, 0, 10);
-        }
-
-        self::assertSame($sidecarExpected, $enc->getSidecar());
+        self::assertSame(42, $sink->getSize());
+        self::assertSame('', $writer->getSidecar());
+        self::assertFalse($writer->isWritable());
+        $this->expectException(\RuntimeException::class);
+        $writer->write('x');
     }
 }
-
