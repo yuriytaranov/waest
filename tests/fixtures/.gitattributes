@@ -1,0 +1,4 @@
+*.original binary
+*.encrypted binary
+*.key binary
+*.sidecar binary
