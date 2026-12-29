@@ -162,7 +162,9 @@ final class EncryptingStream extends EncryptedStreamDecorator
     public function close(): void
     {
         // An untouched, nonempty source must never be overwritten on close.
-        if ($this->mode === 'read' || ($this->mode === null && (!$this->isWritable() || $this->stream->getSize() !== 0))) {
+        $unusedSource = $this->mode === null && $this->stream->isReadable()
+            && (!$this->stream->isWritable() || $this->stream->getSize() !== 0);
+        if ($this->mode === 'read' || $unusedSource) {
             $this->mode = 'read';
             $this->stream->close();
             $this->pending = '';
@@ -193,7 +195,8 @@ final class EncryptingStream extends EncryptedStreamDecorator
                 $this->pending .= $this->finish();
                 break;
             }
-            $chunk = $this->stream->read(self::CHUNK_SIZE);
+            $needed = max(self::BLOCK_SIZE, $length - strlen($this->pending));
+            $chunk = $this->stream->read(min(self::CHUNK_SIZE, $needed));
             if ($chunk === '' && !$this->stream->eof()) {
                 throw new RuntimeException('Plaintext stream made no progress.');
             }

@@ -4,6 +4,7 @@ declare(strict_types=1);
 namespace Waest\Tests;
 
 use GuzzleHttp\Psr7\FnStream;
+use GuzzleHttp\Psr7\NoSeekStream;
 use GuzzleHttp\Psr7\Utils;
 use PHPUnit\Framework\TestCase;
 use Random\RandomException;
@@ -177,6 +178,29 @@ final class DecryptingStreamTest extends TestCase
         self::assertSame(substr($plain, 16), $reader->getContents());
         $reader->rewind();
         self::assertSame($plain, (string) $reader);
+    }
+
+    public function testSeekAcrossTemporaryFileBoundaryOnNonSeekableSource(): void
+    {
+        $key = random_bytes(32);
+        $source = Utils::streamFor(Utils::tryFopen('php://temp', 'w+b'));
+        $writer = new EncryptingStream($source, $key, 'DOCUMENT');
+        $chunk = str_repeat('0123456789abcdef', 4096);
+        for ($i = 0; $i < 32; ++$i) {
+            $writer->write($chunk);
+        }
+        $writer->write('end');
+        $writer->close();
+        $source->rewind();
+
+        $reader = new DecryptingStream(new NoSeekStream($source), $key, 'DOCUMENT');
+        $reader->seek(2 * 1024 * 1024 - 3);
+        self::assertSame('defend', $reader->read(10));
+        self::assertTrue($reader->eof());
+        $reader->rewind();
+        self::assertSame('0123', $reader->read(4));
+        $reader->close();
+        self::assertFalse($reader->isReadable());
     }
 
     public function testTruncatedPayloadNeverReturnsPlaintext(): void
